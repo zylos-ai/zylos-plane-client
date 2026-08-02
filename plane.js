@@ -370,7 +370,7 @@ function resolveConfig(env = process.env, home = os.homedir(), fsImpl = fs) {
   } catch {
     throw new CliError('config_error', 'baseUrl must be a valid absolute URL');
   }
-  const loopback = ['localhost', '127.0.0.1', '::1'].includes(parsedUrl.hostname);
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsedUrl.hostname);
   if (parsedUrl.protocol !== 'https:' && !(parsedUrl.protocol === 'http:' && loopback)) {
     throw new CliError('config_error', 'baseUrl must use HTTPS; HTTP is allowed only for loopback tests');
   }
@@ -390,11 +390,11 @@ function resolveConfig(env = process.env, home = os.homedir(), fsImpl = fs) {
   };
 }
 
-function redactText(value, secrets = []) {
+function redactText(value, secrets = [], maxLength = ERROR_TEXT_LIMIT) {
   let text = String(value ?? '');
   for (const secret of secrets.filter(Boolean)) text = text.split(secret).join('[REDACTED]');
   text = text.replace(/(x-api-key\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]');
-  return text.slice(0, ERROR_TEXT_LIMIT);
+  return maxLength === null ? text : text.slice(0, maxLength);
 }
 
 function requestId(headers) {
@@ -420,8 +420,26 @@ async function executeRequest(request, config, fetchImpl = globalThis.fetch) {
       signal: controller.signal,
     });
   } catch (error) {
+    clearTimeout(timer);
     const timedOut = controller.signal.aborted || error?.name === 'AbortError';
     throw new CliError('network_error', timedOut ? 'request timed out' : redactText(error?.message || 'request failed', [config.apiKey]), {
+      method: request.method,
+      path: request.path,
+      details: timedOut ? { timeoutMs: config.timeoutMs } : {},
+    });
+  }
+
+  if (response.status === 204) {
+    clearTimeout(timer);
+    return { ok: true, status: 204 };
+  }
+
+  let text;
+  try {
+    text = await response.text();
+  } catch (error) {
+    const timedOut = controller.signal.aborted || error?.name === 'AbortError';
+    throw new CliError('network_error', timedOut ? 'request timed out' : redactText(error?.message || 'response body failed', [config.apiKey]), {
       method: request.method,
       path: request.path,
       details: timedOut ? { timeoutMs: config.timeoutMs } : {},
@@ -429,9 +447,6 @@ async function executeRequest(request, config, fetchImpl = globalThis.fetch) {
   } finally {
     clearTimeout(timer);
   }
-
-  if (response.status === 204) return { ok: true, status: 204 };
-  const text = await response.text();
   let data;
   try {
     data = text === '' ? null : JSON.parse(text);
@@ -456,14 +471,14 @@ async function executeRequest(request, config, fetchImpl = globalThis.fetch) {
       retryAfter: response.headers.get('retry-after'),
     });
   }
-  return sanitizeValue(data, [config.apiKey]);
+  return sanitizeValue(data, [config.apiKey], null);
 }
 
-function sanitizeValue(value, secrets) {
-  if (typeof value === 'string') return redactText(value, secrets);
-  if (Array.isArray(value)) return value.map(item => sanitizeValue(item, secrets));
+function sanitizeValue(value, secrets, maxLength = ERROR_TEXT_LIMIT) {
+  if (typeof value === 'string') return redactText(value, secrets, maxLength);
+  if (Array.isArray(value)) return value.map(item => sanitizeValue(item, secrets, maxLength));
   if (isPlainObject(value)) {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeValue(item, secrets)]));
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeValue(item, secrets, maxLength)]));
   }
   return value;
 }
@@ -472,6 +487,12 @@ function help(input = {}) {
   if (!isPlainObject(input)) usage('help input must be a JSON object');
   for (const key of Object.keys(input)) if (key !== 'command') usage(`unknown help field: ${key}`);
   if (input.command !== undefined) {
+    if (input.command === 'version') {
+      return {
+        name: 'plane-client', version: VERSION, command: input.command, tier: 'Built-in',
+        required: [], dataFields: [], queryFields: [], destructive: false,
+      };
+    }
     if (!COMMANDS[input.command]) usage(`unknown command: ${input.command}`);
     const spec = COMMANDS[input.command];
     return {

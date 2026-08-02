@@ -135,6 +135,17 @@ test('server error bodies are recursively redacted', async () => {
   });
 });
 
+test('server error strings remain bounded', async () => {
+  await withServer((_req, res) => {
+    res.statusCode = 400;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ detail: 'x'.repeat(5_000) }));
+  }, async baseUrl => {
+    const value = await errorPayload(executeRequest({ method: 'GET', path: '/long-error' }, config(baseUrl)));
+    assert.equal(value.details.detail.length, 2_000);
+  });
+});
+
 test('successful bodies cannot echo the configured API key', async () => {
   await withServer((_req, res) => {
     res.setHeader('content-type', 'application/json');
@@ -143,6 +154,30 @@ test('successful bodies cannot echo the configured API key', async () => {
     const value = await executeRequest({ method: 'GET', path: '/echo' }, config(baseUrl));
     assert.doesNotMatch(JSON.stringify(value), new RegExp(fakeKey));
     assert.match(value.note, /REDACTED/);
+  });
+});
+
+test('successful bodies preserve strings longer than the error text limit while redacting secrets', async () => {
+  const prefix = 'x'.repeat(5_000);
+  await withServer((_req, res) => {
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ description_html: `${prefix} ${fakeKey}` }));
+  }, async baseUrl => {
+    const value = await executeRequest({ method: 'GET', path: '/long' }, config(baseUrl));
+    assert.equal(value.description_html, `${prefix} [REDACTED]`);
+    assert.ok(value.description_html.length > 2_000);
+  });
+});
+
+test('the request timeout remains active while reading the response body', async () => {
+  await withServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"pending":');
+    setTimeout(() => res.end('true}'), 100);
+  }, async baseUrl => {
+    const value = await errorPayload(executeRequest({ method: 'GET', path: '/slow-body' }, config(baseUrl, 10)));
+    assert.equal(value.error, 'network_error');
+    assert.match(value.message, /timed out/);
   });
 });
 

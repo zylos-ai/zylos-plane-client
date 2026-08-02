@@ -132,3 +132,10 @@ test('help is generated from the registry and identifies destructive operations'
   assert.equal(one.destructive, true);
   assert.ok(help().commands.some(command => command.name === 'work-item.list'));
 });
+
+test('help describes the built-in version command', () => {
+  assert.deepEqual(help({ command: 'version' }), {
+    name: 'plane-client', version: require('../plane.js').VERSION, command: 'version', tier: 'Built-in',
+    required: [], dataFields: [], queryFields: [], destructive: false,
+  });
+});

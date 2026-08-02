@@ -51,6 +51,10 @@ test('help succeeds without configuration and emits JSON only', () => {
   assert.equal(result.status, 0);
   assert.equal(result.stderr, '');
   assert.equal(JSON.parse(result.stdout).command, 'project.list');
+
+  const builtIn = spawnSync(process.execPath, [cli, 'help', '{"command":"version"}'], { encoding: 'utf8', env: {} });
+  assert.equal(builtIn.status, 0);
+  assert.equal(JSON.parse(builtIn.stdout).command, 'version');
 });
 
 test('malformed JSON and unknown commands fail on stderr without requiring config', () => {
@@ -143,6 +147,7 @@ test('URL and timeout safety boundaries are enforced', () => {
   ];
   for (const item of cases) assert.throws(() => resolveConfig(item, '/unused'), CliError);
   assert.equal(resolveConfig(env({ PLANE_BASE_URL: 'http://127.0.0.1:1234' }), '/unused').baseUrl, 'http://127.0.0.1:1234');
+  assert.equal(resolveConfig(env({ PLANE_BASE_URL: 'http://[::1]:1234' }), '/unused').baseUrl, 'http://[::1]:1234');
 });
 
 test('API key is absent from help, version, and config errors', async () => {
