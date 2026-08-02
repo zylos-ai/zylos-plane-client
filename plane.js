@@ -1,0 +1,557 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const VERSION = '0.1.0';
+const USER_AGENT = `zylos-plane-client/${VERSION}`;
+const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_TIMEOUT_MS = 300_000;
+const ERROR_TEXT_LIMIT = 2_000;
+
+class CliError extends Error {
+  constructor(error, message, extra = {}) {
+    super(message);
+    this.name = 'CliError';
+    this.payload = { error, message, ...extra };
+  }
+}
+
+const seg = value => encodeURIComponent(String(value));
+const root = a => `/api/v1/workspaces/${seg(a.workspaceSlug)}`;
+const projectRoot = a => `${root(a)}/projects/${seg(a.projectId)}`;
+const workItemRoot = a => `${projectRoot(a)}/work-items/${seg(a.workItemId)}`;
+
+const COMMON_QUERY = {
+  cursor: 'cursor',
+  perPage: 'per_page',
+  orderBy: 'order_by',
+  limit: 'limit',
+  offset: 'offset',
+  fields: 'fields',
+  expand: 'expand',
+  pql: 'pql',
+  filters: 'filters',
+};
+
+const PROJECT_DATA = [
+  'name', 'identifier', 'description', 'description_html', 'lead',
+  'default_assignee', 'project_lead', 'default_assignee_id', 'icon', 'emoji',
+  'cover_image', 'module_view', 'cycle_view', 'issue_views', 'page_view', 'inbox_view',
+];
+const WORK_ITEM_DATA = [
+  'name', 'description_html', 'description_json', 'state', 'assignees', 'priority',
+  'labels', 'parent', 'estimate_point', 'type', 'module', 'start_date',
+  'target_date', 'sort_order',
+];
+const STATE_DATA = ['name', 'color', 'group', 'description', 'sequence'];
+const LABEL_DATA = ['name', 'color', 'description', 'parent'];
+const COMMENT_DATA = ['comment_html', 'comment_json', 'access'];
+const CYCLE_DATA = ['name', 'description', 'start_date', 'end_date', 'owned_by', 'timezone'];
+const MODULE_DATA = [
+  'name', 'description', 'description_text', 'description_html', 'start_date',
+  'target_date', 'status', 'lead', 'members',
+];
+
+function endpoint(method, pathBuilder, options = {}) {
+  return { method, pathBuilder, tier: 'Official/CE', ...options };
+}
+
+function crudFamily({ name, collection, item, idField, dataFields, createRequired, tier = 'Official/CE' }) {
+  return {
+    [`${name}.list`]: endpoint('GET', collection, { required: ['projectId'], query: COMMON_QUERY, tier }),
+    [`${name}.get`]: endpoint('GET', item, { required: ['projectId', idField], tier }),
+    [`${name}.create`]: endpoint('POST', collection, {
+      required: ['projectId', 'data'], dataFields, dataRequired: createRequired, tier,
+    }),
+    [`${name}.update`]: endpoint('PATCH', item, {
+      required: ['projectId', idField, 'data'], dataFields, nonEmptyData: true, tier,
+    }),
+    [`${name}.delete`]: endpoint('DELETE', item, {
+      required: ['projectId', idField, 'confirm'], destructiveTarget: idField, tier,
+    }),
+  };
+}
+
+const COMMANDS = {
+  'project.list': endpoint('GET', a => `${root(a)}/projects/`, {
+    required: [], query: { ...COMMON_QUERY, search: 'search' }, tier: 'CE-live',
+  }),
+  'project.get': endpoint('GET', a => `${projectRoot(a)}/`, { required: ['projectId'] }),
+  'project.create': endpoint('POST', a => `${root(a)}/projects/`, {
+    required: ['data'], dataFields: PROJECT_DATA, dataRequired: ['name', 'identifier'],
+  }),
+  'project.update': endpoint('PATCH', a => `${projectRoot(a)}/`, {
+    required: ['projectId', 'data'], dataFields: PROJECT_DATA, nonEmptyData: true,
+  }),
+  'project.delete': endpoint('DELETE', a => `${projectRoot(a)}/`, {
+    required: ['projectId', 'confirm'], destructiveTarget: 'projectId',
+  }),
+
+  'member.workspace-list': endpoint('GET', a => `${root(a)}/members/`, {
+    required: [], query: COMMON_QUERY, tier: 'Probe',
+  }),
+  'member.project-list': endpoint('GET', a => `${projectRoot(a)}/project-members/`, {
+    required: ['projectId'], query: COMMON_QUERY, tier: 'Probe',
+  }),
+
+  'work-item.list': endpoint('GET', a => `${projectRoot(a)}/work-items/`, {
+    required: ['projectId'], query: { ...COMMON_QUERY, search: 'search' }, tier: 'CE-live',
+  }),
+  'work-item.get': endpoint('GET', a => `${workItemRoot(a)}/`, {
+    required: ['projectId', 'workItemId'], query: { fields: 'fields', expand: 'expand' },
+  }),
+  'work-item.create': endpoint('POST', a => `${projectRoot(a)}/work-items/`, {
+    required: ['projectId', 'data'], dataFields: WORK_ITEM_DATA, dataRequired: ['name'],
+  }),
+  'work-item.update': endpoint('PATCH', a => `${workItemRoot(a)}/`, {
+    required: ['projectId', 'workItemId', 'data'], dataFields: WORK_ITEM_DATA, nonEmptyData: true,
+  }),
+  'work-item.delete': endpoint('DELETE', a => `${workItemRoot(a)}/`, {
+    required: ['projectId', 'workItemId', 'confirm'], destructiveTarget: 'workItemId',
+  }),
+  'work-item.by-identifier': endpoint('GET', a => `${root(a)}/work-items/${seg(a.identifier)}/`, {
+    required: ['identifier'], tier: 'Probe',
+  }),
+  'work-item.search': endpoint('GET', a => `${root(a)}/work-items/search/`, {
+    required: ['query'], query: { search: 'search', projectId: 'project_id', ...COMMON_QUERY },
+    queryRequired: ['search'], tier: 'Probe',
+  }),
+
+  ...crudFamily({
+    name: 'state', idField: 'stateId', dataFields: STATE_DATA,
+    createRequired: ['name', 'color'],
+    collection: a => `${projectRoot(a)}/states/`,
+    item: a => `${projectRoot(a)}/states/${seg(a.stateId)}/`,
+  }),
+  ...crudFamily({
+    name: 'label', idField: 'labelId', dataFields: LABEL_DATA,
+    createRequired: ['name'], tier: 'Probe',
+    collection: a => `${projectRoot(a)}/labels/`,
+    item: a => `${projectRoot(a)}/labels/${seg(a.labelId)}/`,
+  }),
+
+  'comment.list': endpoint('GET', a => `${workItemRoot(a)}/comments/`, {
+    required: ['projectId', 'workItemId'], query: COMMON_QUERY,
+  }),
+  'comment.get': endpoint('GET', a => `${workItemRoot(a)}/comments/${seg(a.commentId)}/`, {
+    required: ['projectId', 'workItemId', 'commentId'],
+  }),
+  'comment.create': endpoint('POST', a => `${workItemRoot(a)}/comments/`, {
+    required: ['projectId', 'workItemId', 'data'], dataFields: COMMENT_DATA,
+    dataAnyOf: ['comment_html', 'comment_json'],
+  }),
+  'comment.update': endpoint('PATCH', a => `${workItemRoot(a)}/comments/${seg(a.commentId)}/`, {
+    required: ['projectId', 'workItemId', 'commentId', 'data'],
+    dataFields: COMMENT_DATA, nonEmptyData: true,
+  }),
+  'comment.delete': endpoint('DELETE', a => `${workItemRoot(a)}/comments/${seg(a.commentId)}/`, {
+    required: ['projectId', 'workItemId', 'commentId', 'confirm'], destructiveTarget: 'commentId',
+  }),
+
+  ...crudFamily({
+    name: 'cycle', idField: 'cycleId', dataFields: CYCLE_DATA,
+    createRequired: ['name'],
+    collection: a => `${projectRoot(a)}/cycles/`,
+    item: a => `${projectRoot(a)}/cycles/${seg(a.cycleId)}/`,
+  }),
+  'cycle.work-item-list': endpoint('GET', a => `${projectRoot(a)}/cycles/${seg(a.cycleId)}/cycle-issues/`, {
+    required: ['projectId', 'cycleId'], query: COMMON_QUERY, tier: 'Probe',
+  }),
+  'cycle.work-item-add': endpoint('POST', a => `${projectRoot(a)}/cycles/${seg(a.cycleId)}/cycle-issues/`, {
+    required: ['projectId', 'cycleId', 'workItemIds'], bodyBuilder: a => ({ issues: a.workItemIds }), tier: 'Probe',
+  }),
+  'cycle.work-item-remove': endpoint('DELETE', a => `${projectRoot(a)}/cycles/${seg(a.cycleId)}/cycle-issues/${seg(a.workItemId)}/`, {
+    required: ['projectId', 'cycleId', 'workItemId', 'confirm'], destructiveTarget: 'workItemId', tier: 'Probe',
+  }),
+
+  ...crudFamily({
+    name: 'module', idField: 'moduleId', dataFields: MODULE_DATA,
+    createRequired: ['name'],
+    collection: a => `${projectRoot(a)}/modules/`,
+    item: a => `${projectRoot(a)}/modules/${seg(a.moduleId)}/`,
+  }),
+  'module.work-item-list': endpoint('GET', a => `${projectRoot(a)}/modules/${seg(a.moduleId)}/module-issues/`, {
+    required: ['projectId', 'moduleId'], query: COMMON_QUERY, tier: 'Probe',
+  }),
+  'module.work-item-add': endpoint('POST', a => `${projectRoot(a)}/modules/${seg(a.moduleId)}/module-issues/`, {
+    required: ['projectId', 'moduleId', 'workItemIds'], bodyBuilder: a => ({ issues: a.workItemIds }), tier: 'Probe',
+  }),
+  'module.work-item-remove': endpoint('DELETE', a => `${projectRoot(a)}/modules/${seg(a.moduleId)}/module-issues/${seg(a.workItemId)}/`, {
+    required: ['projectId', 'moduleId', 'workItemId', 'confirm'], destructiveTarget: 'workItemId', tier: 'Probe',
+  }),
+
+  'intake.list': endpoint('GET', a => `${projectRoot(a)}/intake-issues/`, {
+    required: ['projectId'], query: COMMON_QUERY, tier: 'Probe',
+  }),
+  'intake.create': endpoint('POST', a => `${projectRoot(a)}/intake-issues/`, {
+    required: ['projectId', 'data'], dataFields: ['issue'], nestedRequired: { issue: ['name'] }, tier: 'Probe',
+  }),
+  'attachment.list': endpoint('GET', a => `${workItemRoot(a)}/attachments/`, {
+    required: ['projectId', 'workItemId'], query: COMMON_QUERY, tier: 'Probe',
+  }),
+  'activity.list': endpoint('GET', a => `${workItemRoot(a)}/activities/`, {
+    required: ['projectId', 'workItemId'], query: COMMON_QUERY, tier: 'Probe',
+  }),
+  'link.list': endpoint('GET', a => `${workItemRoot(a)}/links/`, {
+    required: ['projectId', 'workItemId'], query: COMMON_QUERY, tier: 'Probe',
+  }),
+  'link.create': endpoint('POST', a => `${workItemRoot(a)}/links/`, {
+    required: ['projectId', 'workItemId', 'data'], dataFields: ['title', 'url'], dataRequired: ['url'], tier: 'Probe',
+  }),
+};
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function usage(message, details) {
+  throw new CliError('usage_error', message, details === undefined ? {} : { details });
+}
+
+function requireString(args, field) {
+  if (typeof args[field] !== 'string' || args[field].trim() === '') usage(`${field} must be a non-empty string`);
+}
+
+function validateArgs(command, args) {
+  const spec = COMMANDS[command];
+  if (!spec) usage(`unknown command: ${command}`, { commands: Object.keys(COMMANDS).sort() });
+  if (!isPlainObject(args)) usage('command input must be a JSON object');
+
+  const allowed = new Set([...(spec.required || []), ...(spec.query ? ['query'] : []), ...(spec.dataFields ? ['data'] : [])]);
+  for (const key of Object.keys(args)) {
+    if (!allowed.has(key)) usage(`unknown field for ${command}: ${key}`);
+  }
+  for (const field of spec.required || []) {
+    if (!(field in args)) usage(`missing required field: ${field}`);
+  }
+  for (const field of spec.required || []) {
+    if (field.endsWith('Id') || field === 'identifier' || field === 'confirm') requireString(args, field);
+  }
+  if ('workItemIds' in args) {
+    if (!Array.isArray(args.workItemIds) || args.workItemIds.length === 0 || args.workItemIds.some(v => typeof v !== 'string' || !v.trim())) {
+      usage('workItemIds must be a non-empty array of non-empty strings');
+    }
+  }
+  if (spec.destructiveTarget && args.confirm !== args[spec.destructiveTarget]) {
+    usage(`confirm must exactly match ${spec.destructiveTarget}`);
+  }
+  if ('data' in args) validateData(command, spec, args.data);
+  if ('query' in args) validateQuery(command, spec, args.query);
+  return spec;
+}
+
+function validateData(command, spec, data) {
+  if (!isPlainObject(data)) usage('data must be a JSON object');
+  for (const key of Object.keys(data)) {
+    if (!spec.dataFields.includes(key)) usage(`unknown data field for ${command}: ${key}`);
+  }
+  if (spec.nonEmptyData && Object.keys(data).length === 0) usage('data must not be empty');
+  for (const key of spec.dataRequired || []) {
+    if (!(key in data) || data[key] === '' || data[key] === null) usage(`missing required data field: ${key}`);
+  }
+  if (spec.dataAnyOf && !spec.dataAnyOf.some(key => key in data)) {
+    usage(`data must contain at least one of: ${spec.dataAnyOf.join(', ')}`);
+  }
+  for (const [parent, fields] of Object.entries(spec.nestedRequired || {})) {
+    if (!isPlainObject(data[parent])) usage(`data.${parent} must be a JSON object`);
+    for (const field of fields) {
+      if (!(field in data[parent]) || data[parent][field] === '') usage(`missing required data field: ${parent}.${field}`);
+    }
+  }
+  if ('priority' in data && !['none', 'urgent', 'high', 'medium', 'low'].includes(data.priority)) {
+    usage('data.priority must be one of none, urgent, high, medium, low');
+  }
+  if ('group' in data && !['backlog', 'unstarted', 'started', 'completed', 'cancelled', 'triage'].includes(data.group)) {
+    usage('data.group has an unsupported state group');
+  }
+}
+
+function validateQuery(command, spec, query) {
+  if (!isPlainObject(query)) usage('query must be a JSON object');
+  for (const key of Object.keys(query)) {
+    if (!Object.prototype.hasOwnProperty.call(spec.query, key)) usage(`unknown query field for ${command}: ${key}`);
+  }
+  for (const key of spec.queryRequired || []) {
+    if (!(key in query) || query[key] === '') usage(`missing required query field: ${key}`);
+  }
+  if ('filters' in query && !isPlainObject(query.filters)) usage('query.filters must be a JSON object');
+}
+
+function buildQuery(spec, query = {}) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value === undefined || value === null) continue;
+    const wireKey = spec.query[key];
+    if (key === 'filters') {
+      params.set(wireKey, JSON.stringify(value));
+    } else if (Array.isArray(value)) {
+      params.set(wireKey, value.join(','));
+    } else if (typeof value === 'object') {
+      usage(`query.${key} must be a scalar or array`);
+    } else {
+      params.set(wireKey, String(value));
+    }
+  }
+  const text = params.toString();
+  return text ? `?${text}` : '';
+}
+
+function buildRequest(command, args, config) {
+  const spec = validateArgs(command, args);
+  const context = { ...args, workspaceSlug: config.workspaceSlug };
+  const apiPath = `${spec.pathBuilder(context)}${spec.query ? buildQuery(spec, args.query) : ''}`;
+  const body = spec.bodyBuilder ? spec.bodyBuilder(args) : args.data;
+  return { method: spec.method, path: apiPath, body, tier: spec.tier };
+}
+
+function configCandidates(env, home) {
+  if (env.PLANE_CONFIG_PATH) return [{ file: path.resolve(env.PLANE_CONFIG_PATH), required: true }];
+  return [
+    { file: path.join(home, 'zylos/components/plane-client/config.json'), required: false },
+    { file: path.join(home, '.plane/cli.json'), required: false },
+  ];
+}
+
+function readConfigFile(env = process.env, home = os.homedir(), fsImpl = fs) {
+  for (const candidate of configCandidates(env, home)) {
+    let raw;
+    try {
+      raw = fsImpl.readFileSync(candidate.file, 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT' && !candidate.required) continue;
+      throw new CliError('config_error', candidate.required && error.code === 'ENOENT'
+        ? 'PLANE_CONFIG_PATH does not exist'
+        : 'unable to read Plane config');
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      throw new CliError('config_error', 'Plane config is not valid JSON');
+    }
+    if (!isPlainObject(parsed)) throw new CliError('config_error', 'Plane config must be a JSON object');
+    if (parsed.apiKey && process.platform !== 'win32') {
+      let mode;
+      try {
+        mode = fsImpl.statSync(candidate.file).mode;
+      } catch {
+        throw new CliError('config_error', 'unable to inspect Plane config permissions');
+      }
+      if ((mode & 0o077) !== 0) {
+        throw new CliError('config_error', 'Plane config containing apiKey must have mode 0600 or stricter');
+      }
+    }
+    return parsed;
+  }
+  return {};
+}
+
+function resolveConfig(env = process.env, home = os.homedir(), fsImpl = fs) {
+  const file = readConfigFile(env, home, fsImpl);
+  const config = {
+    baseUrl: env.PLANE_BASE_URL ?? file.baseUrl,
+    apiKey: env.PLANE_API_KEY ?? file.apiKey,
+    workspaceSlug: env.PLANE_WORKSPACE_SLUG ?? file.workspaceSlug,
+    timeoutMs: env.PLANE_TIMEOUT_MS ?? file.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+  };
+  if (!config.baseUrl || !config.apiKey || !config.workspaceSlug) {
+    throw new CliError('config_error', 'baseUrl, apiKey, and workspaceSlug are required');
+  }
+  if (typeof config.apiKey !== 'string' || !config.apiKey) throw new CliError('config_error', 'apiKey must be a non-empty string');
+  if (typeof config.workspaceSlug !== 'string' || !config.workspaceSlug.trim()) {
+    throw new CliError('config_error', 'workspaceSlug must be a non-empty string');
+  }
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(config.baseUrl);
+  } catch {
+    throw new CliError('config_error', 'baseUrl must be a valid absolute URL');
+  }
+  const loopback = ['localhost', '127.0.0.1', '::1'].includes(parsedUrl.hostname);
+  if (parsedUrl.protocol !== 'https:' && !(parsedUrl.protocol === 'http:' && loopback)) {
+    throw new CliError('config_error', 'baseUrl must use HTTPS; HTTP is allowed only for loopback tests');
+  }
+  if (/\/api\/v1(?:\/|$)/.test(parsedUrl.pathname)) {
+    throw new CliError('config_error', 'baseUrl must not include /api/v1');
+  }
+  if (parsedUrl.search || parsedUrl.hash) throw new CliError('config_error', 'baseUrl must not include query or fragment');
+  const timeoutMs = Number(config.timeoutMs);
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
+    throw new CliError('config_error', `timeoutMs must be an integer from 1 to ${MAX_TIMEOUT_MS}`);
+  }
+  return {
+    baseUrl: parsedUrl.toString().replace(/\/+$/, ''),
+    apiKey: config.apiKey,
+    workspaceSlug: config.workspaceSlug.trim(),
+    timeoutMs,
+  };
+}
+
+function redactText(value, secrets = []) {
+  let text = String(value ?? '');
+  for (const secret of secrets.filter(Boolean)) text = text.split(secret).join('[REDACTED]');
+  text = text.replace(/(x-api-key\s*[:=]\s*)[^\s,;]+/gi, '$1[REDACTED]');
+  return text.slice(0, ERROR_TEXT_LIMIT);
+}
+
+function requestId(headers) {
+  return headers.get('x-request-id') || headers.get('x-plane-request-id') || null;
+}
+
+async function executeRequest(request, config, fetchImpl = globalThis.fetch) {
+  if (typeof fetchImpl !== 'function') throw new CliError('network_error', 'global fetch is unavailable; Node.js 18 or newer is required');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+  const url = `${config.baseUrl}${request.path}`;
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: request.method,
+      headers: {
+        'X-API-Key': config.apiKey,
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+        ...(request.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      body: request.body === undefined ? undefined : JSON.stringify(request.body),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    const timedOut = controller.signal.aborted || error?.name === 'AbortError';
+    throw new CliError('network_error', timedOut ? 'request timed out' : redactText(error?.message || 'request failed', [config.apiKey]), {
+      method: request.method,
+      path: request.path,
+      details: timedOut ? { timeoutMs: config.timeoutMs } : {},
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+
+  if (response.status === 204) return { ok: true, status: 204 };
+  const text = await response.text();
+  let data;
+  try {
+    data = text === '' ? null : JSON.parse(text);
+  } catch {
+    const safeText = redactText(text, [config.apiKey]);
+    if (!response.ok) {
+      throw new CliError('http_error', 'request failed', {
+        status: response.status, method: request.method, path: request.path,
+        details: { text: safeText }, requestId: requestId(response.headers),
+        retryAfter: response.headers.get('retry-after'),
+      });
+    }
+    throw new CliError('protocol_error', 'server returned a non-JSON response', {
+      status: response.status, method: request.method, path: request.path,
+      details: { text: safeText }, requestId: requestId(response.headers),
+    });
+  }
+  if (!response.ok) {
+    throw new CliError('http_error', 'request failed', {
+      status: response.status, method: request.method, path: request.path,
+      details: sanitizeValue(data, [config.apiKey]), requestId: requestId(response.headers),
+      retryAfter: response.headers.get('retry-after'),
+    });
+  }
+  return sanitizeValue(data, [config.apiKey]);
+}
+
+function sanitizeValue(value, secrets) {
+  if (typeof value === 'string') return redactText(value, secrets);
+  if (Array.isArray(value)) return value.map(item => sanitizeValue(item, secrets));
+  if (isPlainObject(value)) {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, sanitizeValue(item, secrets)]));
+  }
+  return value;
+}
+
+function help(input = {}) {
+  if (!isPlainObject(input)) usage('help input must be a JSON object');
+  for (const key of Object.keys(input)) if (key !== 'command') usage(`unknown help field: ${key}`);
+  if (input.command !== undefined) {
+    if (!COMMANDS[input.command]) usage(`unknown command: ${input.command}`);
+    const spec = COMMANDS[input.command];
+    return {
+      name: 'plane-client', version: VERSION, command: input.command, method: spec.method,
+      tier: spec.tier, required: spec.required || [],
+      dataFields: spec.dataFields || [], queryFields: spec.query ? Object.keys(spec.query) : [],
+      destructive: Boolean(spec.destructiveTarget),
+    };
+  }
+  return {
+    name: 'plane-client', version: VERSION,
+    usage: "node plane.js <command> '<json>'",
+    commands: Object.entries(COMMANDS).sort(([a], [b]) => a.localeCompare(b)).map(([name, spec]) => ({
+      name, method: spec.method, tier: spec.tier, destructive: Boolean(spec.destructiveTarget),
+    })),
+  };
+}
+
+function parseInput(raw) {
+  if (raw === undefined) return {};
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    usage('command input must be valid JSON');
+  }
+  if (!isPlainObject(value)) usage('command input must be a JSON object');
+  return value;
+}
+
+function output(value, stream = process.stdout) {
+  stream.write(`${JSON.stringify(value)}\n`);
+}
+
+async function main(argv = process.argv.slice(2), io = { stdout: process.stdout, stderr: process.stderr }, deps = {}) {
+  try {
+    const command = argv[0] || 'help';
+    if (argv.length > 2) usage('expected one command and at most one JSON object');
+    const input = parseInput(argv[1]);
+    if (command === 'version') {
+      if (Object.keys(input).length) usage('version does not accept fields');
+      output({ name: 'plane-client', version: VERSION, node: '>=18' }, io.stdout);
+      return 0;
+    }
+    if (command === 'help') {
+      output(help(input), io.stdout);
+      return 0;
+    }
+    validateArgs(command, input);
+    const config = resolveConfig(deps.env || process.env, deps.home || os.homedir(), deps.fs || fs);
+    if (JSON.stringify(input).includes(config.apiKey)) {
+      throw new CliError('usage_error', 'Plane credentials must not appear in command JSON');
+    }
+    const request = buildRequest(command, input, config);
+    const result = await executeRequest(request, config, deps.fetch || globalThis.fetch);
+    output(result, io.stdout);
+    return 0;
+  } catch (error) {
+    const payload = error instanceof CliError ? error.payload : { error: 'internal_error', message: 'unexpected client failure' };
+    output(payload, io.stderr);
+    return 1;
+  }
+}
+
+if (require.main === module) {
+  main().then(code => { process.exitCode = code; });
+}
+
+module.exports = {
+  VERSION,
+  COMMANDS,
+  CliError,
+  buildQuery,
+  buildRequest,
+  executeRequest,
+  help,
+  main,
+  parseInput,
+  readConfigFile,
+  redactText,
+  resolveConfig,
+  validateArgs,
+};
