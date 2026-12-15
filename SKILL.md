@@ -5,7 +5,7 @@ description: >-
   Use for Plane projects, work items, states, labels, comments, cycles, modules, members, intake
   probes, filters, and pagination. Also use when an agent needs safe Plane CRUD without browser
   automation or MCP. Never place Plane credentials in command JSON, chat, logs, or documents.
-version: 0.1.0
+version: 0.2.0
 type: capability
 
 lifecycle:
@@ -49,6 +49,24 @@ node "$PLANE_CLI" work-item.create '{"projectId":"PROJECT_ID","data":{"name":"Fi
 node "$PLANE_CLI" comment.create '{"projectId":"PROJECT_ID","workItemId":"WORK_ITEM_ID","data":{"comment_html":"<p>Done</p>"}}'
 node "$PLANE_CLI" help '{"command":"work-item.update"}'
 ```
+
+### Field names at a glance
+
+Path IDs are top-level camelCase (`projectId`, `workItemId`, `cycleId`, `stateId`). Paging, filters and search go inside `query` (`perPage`, `cursor`, `orderBy`, `filters`, `search`). Writable fields go inside `data`, using Plane's snake_case names. `projectId` is always the project UUID, never a key such as `PROJ`.
+
+| Command | Input |
+|---|---|
+| `work-item.by-identifier` | `{"identifier":"PROJ-123"}` (quickest way from a key to the item) |
+| `work-item.get` | `{"projectId":P,"workItemId":W}` |
+| `work-item.list` | `{"projectId":P,"query":{"perPage":100,"cursor":"...","filters":{"priority":["high"]}}}` |
+| `work-item.search` | `{"query":{"search":"keyword","projectId":P,"perPage":20}}` (all fields inside `query`) |
+| `work-item.update` | `{"projectId":P,"workItemId":W,"data":{"state":S,"assignees":[M]}}` |
+| `state.list` / `cycle.list` | `{"projectId":P,"query":{"perPage":100}}` |
+| `cycle.work-item-add` | `{"projectId":P,"cycleId":C,"workItemIds":[W]}` (top-level array, not `data`) |
+| `cycle.work-item-remove` | `{"projectId":P,"cycleId":C,"workItemId":W,"confirm":W}` |
+| `link.create` | `{"projectId":P,"workItemId":W,"data":{"title":"...","url":"https://..."}}` |
+
+The client also accepts a few common spellings that can only mean one field: `project_id`, `cycle_id`, `work_item_id` and similar; `per_page`, `page_size`, `order_by`; query fields given at the top level; `data:{"issues":[...]}` or a single `workItemId` for `*.work-item-add`; and `project_identifier` plus `sequence_id` for `work-item.by-identifier`. Any other mistake returns a `usage_error` that lists `required`, `queryFields` and `dataFields`, gives a valid `example`, and often a `didYouMean`. Fix the call from that payload.
 
 Parse stdout as JSON. On failure, parse the single JSON object on stderr and respect the nonzero exit code. Preserve cursor envelopes and use the returned cursor explicitly; the client never auto-paginates or retries.
 

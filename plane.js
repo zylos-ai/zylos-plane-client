@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const USER_AGENT = `zylos-plane-client/${VERSION}`;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 300_000;
@@ -211,6 +211,17 @@ function usage(message, details) {
   throw new CliError('usage_error', message, details === undefined ? {} : { details });
 }
 
+// Single source of the field names each command accepts. validateArgs, help and
+// usage-error details all read it, so they cannot drift apart.
+function commandFields(spec) {
+  return {
+    top: [...(spec.required || []), ...(spec.query ? ['query'] : []), ...(spec.dataFields ? ['data'] : [])],
+    required: spec.required || [],
+    query: spec.query ? Object.keys(spec.query) : [],
+    data: spec.dataFields || [],
+  };
+}
+
 function requireString(args, field) {
   if (typeof args[field] !== 'string' || args[field].trim() === '') usage(`${field} must be a non-empty string`);
 }
@@ -220,7 +231,7 @@ function validateArgs(command, args) {
   if (!spec) usage(`unknown command: ${command}`, { commands: Object.keys(COMMANDS).sort() });
   if (!isPlainObject(args)) usage('command input must be a JSON object');
 
-  const allowed = new Set([...(spec.required || []), ...(spec.query ? ['query'] : []), ...(spec.dataFields ? ['data'] : [])]);
+  const allowed = new Set(commandFields(spec).top);
   for (const key of Object.keys(args)) {
     if (!allowed.has(key)) usage(`unknown field for ${command}: ${key}`);
   }
@@ -483,6 +494,171 @@ function sanitizeValue(value, secrets, maxLength = ERROR_TEXT_LIMIT) {
   return value;
 }
 
+// --- Input normalization ---------------------------------------------------
+// Agents often guess field spellings (project_id, per_page, a top-level perPage,
+// data:{issues:[...]} on *.work-item-add). Spellings that can only mean one field
+// are rewritten to the canonical name before validation. A rewrite happens only
+// when the target is accepted by this command and is not already present;
+// canonical input is returned unchanged. Anything else still fails validation.
+const FIELD_ALIASES = {
+  project_id: 'projectId',
+  work_item_id: 'workItemId', issue_id: 'workItemId', issueId: 'workItemId',
+  work_item_ids: 'workItemIds', issue_ids: 'workItemIds', issueIds: 'workItemIds',
+  cycle_id: 'cycleId', module_id: 'moduleId', state_id: 'stateId', label_id: 'labelId', comment_id: 'commentId',
+  per_page: 'perPage', page_size: 'perPage', pageSize: 'perPage', order_by: 'orderBy',
+};
+const ID_PARTS = {
+  project: ['project_identifier', 'projectIdentifier'],
+  sequence: ['sequence_id', 'sequenceId'],
+};
+
+function canonicalName(key) {
+  return Object.prototype.hasOwnProperty.call(FIELD_ALIASES, key) ? FIELD_ALIASES[key] : key;
+}
+
+function normalizeArgs(command, args) {
+  const spec = COMMANDS[command];
+  if (!spec || !isPlainObject(args)) return args;
+  const fields = commandFields(spec);
+  const top = new Set(fields.top);
+  const queryFields = new Set(fields.query);
+  const out = { ...args };
+  let query = isPlainObject(args.query) ? { ...args.query } : undefined;
+
+  for (const key of Object.keys(args)) {
+    if (top.has(key)) continue;
+    const target = canonicalName(key);
+    if (target !== key && top.has(target) && !(target in out)) {
+      out[target] = out[key];
+      delete out[key];
+    } else if (queryFields.has(target) && (query !== undefined || !('query' in args))) {
+      query = query || {};
+      if (!(target in query)) {
+        query[target] = out[key];
+        delete out[key];
+      }
+    }
+  }
+
+  if (query !== undefined) {
+    for (const key of Object.keys(query)) {
+      if (queryFields.has(key)) continue;
+      const target = canonicalName(key);
+      if (target !== key && queryFields.has(target) && !(target in query)) {
+        query[target] = query[key];
+        delete query[key];
+      }
+    }
+    if (Object.keys(query).length || 'query' in args) out.query = query;
+  }
+
+  // *.work-item-add takes a top-level workItemIds array.
+  if (top.has('workItemIds') && !('workItemIds' in out)) {
+    const data = out.data;
+    const list = Array.isArray(data) ? data
+      : isPlainObject(data) && Object.keys(data).length === 1 ? (data.issues || data.workItemIds) : undefined;
+    if (Array.isArray(list)) {
+      out.workItemIds = list;
+      delete out.data;
+    } else if (typeof out.workItemId === 'string' && !top.has('workItemId')) {
+      out.workItemIds = [out.workItemId];
+      delete out.workItemId;
+    }
+  }
+
+  // work-item.by-identifier takes "PROJ-123"; accept the two halves.
+  if (top.has('identifier') && !('identifier' in out)) {
+    const projectKey = ID_PARTS.project.find(k => k in out);
+    const sequenceKey = ID_PARTS.sequence.find(k => k in out);
+    const project = out[projectKey];
+    const sequence = out[sequenceKey];
+    if (typeof project === 'string' && /^[A-Za-z0-9]+$/.test(project)
+      && (Number.isInteger(sequence) || (typeof sequence === 'string' && /^\d+$/.test(sequence)))) {
+      out.identifier = `${project}-${sequence}`;
+      delete out[projectKey];
+      delete out[sequenceKey];
+    }
+  }
+  return out;
+}
+
+// --- Usage-error details ---------------------------------------------------
+// Each example must pass validateArgs (covered by tests).
+const EXAMPLES = {
+  'project.list': { query: { perPage: 50 } },
+  'work-item.list': { projectId: 'PROJECT_UUID', query: { perPage: 100, cursor: 'CURSOR', filters: { priority: ['high'] } } },
+  'work-item.get': { projectId: 'PROJECT_UUID', workItemId: 'WORK_ITEM_UUID' },
+  'work-item.by-identifier': { identifier: 'PROJ-123' },
+  'work-item.search': { query: { search: 'keyword', projectId: 'PROJECT_UUID', perPage: 20 } },
+  'work-item.create': { projectId: 'PROJECT_UUID', data: { name: 'Title', priority: 'high' } },
+  'work-item.update': { projectId: 'PROJECT_UUID', workItemId: 'WORK_ITEM_UUID', data: { state: 'STATE_UUID' } },
+  'state.list': { projectId: 'PROJECT_UUID' },
+  'cycle.list': { projectId: 'PROJECT_UUID', query: { perPage: 100 } },
+  'cycle.work-item-list': { projectId: 'PROJECT_UUID', cycleId: 'CYCLE_UUID', query: { perPage: 100 } },
+  'cycle.work-item-add': { projectId: 'PROJECT_UUID', cycleId: 'CYCLE_UUID', workItemIds: ['WORK_ITEM_UUID'] },
+  'cycle.work-item-remove': { projectId: 'PROJECT_UUID', cycleId: 'CYCLE_UUID', workItemId: 'WORK_ITEM_UUID', confirm: 'WORK_ITEM_UUID' },
+  'comment.create': { projectId: 'PROJECT_UUID', workItemId: 'WORK_ITEM_UUID', data: { comment_html: '<p>text</p>' } },
+  'activity.list': { projectId: 'PROJECT_UUID', workItemId: 'WORK_ITEM_UUID' },
+  'link.create': { projectId: 'PROJECT_UUID', workItemId: 'WORK_ITEM_UUID', data: { title: 'Link', url: 'https://example.com' } },
+};
+
+function exampleFor(command, spec) {
+  if (EXAMPLES[command]) return EXAMPLES[command];
+  return Object.fromEntries((spec.required || []).map(field => [field, field === 'data' ? {} : field.replace(/Id$/, '').toUpperCase() + '_ID']));
+}
+
+function editDistance(a, b) {
+  const row = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i += 1) {
+    let prev = row[0];
+    row[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const next = Math.min(row[j] + 1, row[j - 1] + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = row[j];
+      row[j] = next;
+    }
+  }
+  return row[b.length];
+}
+
+function closestField(name, candidates) {
+  const norm = value => String(value).toLowerCase().replace(/[_\-\s]/g, '');
+  const target = norm(name);
+  let best = null;
+  let bestScore = 3;
+  for (const candidate of candidates) {
+    const score = editDistance(target, norm(candidate));
+    if (score < bestScore) { best = candidate; bestScore = score; }
+  }
+  return best;
+}
+
+// Adds the accepted fields, a valid example and a likely correction to a
+// usage_error for a known command. Only field names are added, never input values.
+function addUsageDetails(command, error) {
+  const spec = COMMANDS[command];
+  if (!spec || !(error instanceof CliError) || error.payload.error !== 'usage_error') return error;
+  const fields = commandFields(spec);
+  const extra = {
+    required: fields.required,
+    queryFields: fields.query,
+    dataFields: fields.data,
+    example: `node plane.js ${command} '${JSON.stringify(exampleFor(command, spec))}'`,
+  };
+  const match = /^unknown (query |data )?field for [^:]+: (.+)$/.exec(error.payload.message || '');
+  if (match) {
+    const pool = match[1] === 'query ' ? fields.query : match[1] === 'data ' ? fields.data : fields.top;
+    const guess = closestField(match[2], pool);
+    if (guess) extra.didYouMean = guess;
+  }
+  const about = `${error.payload.message || ''}`;
+  if (/project|identifier/i.test(match ? match[2] : about) && (fields.top.includes('projectId') || fields.query.includes('projectId'))) {
+    extra.hint = 'projectId is the project UUID; to look up a key like PROJ-123 use work-item.by-identifier {"identifier":"PROJ-123"}';
+  }
+  Object.assign(error.payload, extra);
+  return error;
+}
+
 function help(input = {}) {
   if (!isPlainObject(input)) usage('help input must be a JSON object');
   for (const key of Object.keys(input)) if (key !== 'command') usage(`unknown help field: ${key}`);
@@ -497,8 +673,8 @@ function help(input = {}) {
     const spec = COMMANDS[input.command];
     return {
       name: 'plane-client', version: VERSION, command: input.command, method: spec.method,
-      tier: spec.tier, required: spec.required || [],
-      dataFields: spec.dataFields || [], queryFields: spec.query ? Object.keys(spec.query) : [],
+      tier: spec.tier, required: commandFields(spec).required,
+      dataFields: commandFields(spec).data, queryFields: commandFields(spec).query,
       destructive: Boolean(spec.destructiveTarget),
     };
   }
@@ -541,12 +717,17 @@ async function main(argv = process.argv.slice(2), io = { stdout: process.stdout,
       output(help(input), io.stdout);
       return 0;
     }
-    validateArgs(command, input);
+    const args = normalizeArgs(command, input);
+    try {
+      validateArgs(command, args);
+    } catch (error) {
+      throw addUsageDetails(command, error);
+    }
     const config = resolveConfig(deps.env || process.env, deps.home || os.homedir(), deps.fs || fs);
     if (JSON.stringify(input).includes(config.apiKey)) {
       throw new CliError('usage_error', 'Plane credentials must not appear in command JSON');
     }
-    const request = buildRequest(command, input, config);
+    const request = buildRequest(command, args, config);
     const result = await executeRequest(request, config, deps.fetch || globalThis.fetch);
     output(result, io.stdout);
     return 0;
@@ -564,12 +745,16 @@ if (require.main === module) {
 module.exports = {
   VERSION,
   COMMANDS,
+  EXAMPLES,
   CliError,
+  addUsageDetails,
+  commandFields,
   buildQuery,
   buildRequest,
   executeRequest,
   help,
   main,
+  normalizeArgs,
   parseInput,
   readConfigFile,
   redactText,
