@@ -176,7 +176,7 @@ test('usage_error lists accepted fields from the same definition as validation a
   assert.deepEqual(err.dataFields, helpOut.dataFields);
   assert.deepEqual(err.queryFields, Object.keys(COMMANDS['work-item.search'].query));
   assert.equal(err.didYouMean, 'perPage');
-  assert.match(err.example, /^node plane\.js work-item\.search '/);
+  assert.match(err.example, /^node "\$PLANE_CLI" work-item\.search '/);
 });
 
 test('usage_error suggests the closest field and explains project keys', async () => {
@@ -201,13 +201,25 @@ test('every EXAMPLES entry passes validation for its command', () => {
   }
 });
 
-test('the example in every usage_error parses and passes validation', () => {
-  for (const command of Object.keys(COMMANDS)) {
-    const error = new plane.CliError('usage_error', `missing required field: x`);
+test('the example in every usage_error passes validation, for every command', () => {
+  const commands = Object.keys(COMMANDS);
+  assert.ok(commands.length > 40);
+  for (const command of commands) {
+    const error = new plane.CliError('usage_error', 'missing required field: x');
     plane.addUsageDetails(command, error);
-    const json = /^node plane\.js \S+ '(.*)'$/.exec(error.payload.example)[1];
-    const input = JSON.parse(json);
-    if (plane.EXAMPLES[command]) assert.doesNotThrow(() => validateArgs(command, input), command);
-    else for (const field of COMMANDS[command].required || []) assert.ok(field in input, `${command} example lacks ${field}`);
+    const match = /^node "\$PLANE_CLI" (\S+) '(.*)'$/.exec(error.payload.example);
+    assert.ok(match, `${command}: unexpected example format ${error.payload.example}`);
+    assert.equal(match[1], command);
+    assert.doesNotThrow(() => validateArgs(command, JSON.parse(match[2])), command);
   }
+});
+
+test('generated examples are valid for every command, not only the hand-written ones', () => {
+  for (const [command, spec] of Object.entries(COMMANDS)) {
+    assert.doesNotThrow(() => validateArgs(command, plane.generatedExample(spec)), command);
+  }
+  const del = plane.generatedExample(COMMANDS['comment.delete']);
+  assert.equal(del.confirm, del.commentId);
+  assert.deepEqual(plane.generatedExample(COMMANDS['module.work-item-add']).workItemIds, ['WORK_ITEM_UUID']);
+  assert.ok(Object.keys(plane.generatedExample(COMMANDS['project.update']).data).length > 0);
 });

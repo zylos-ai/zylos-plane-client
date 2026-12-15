@@ -549,7 +549,7 @@ function normalizeArgs(command, args) {
         delete query[key];
       }
     }
-    if (Object.keys(query).length || 'query' in args) out.query = query;
+    out.query = query;
   }
 
   // *.work-item-add takes a top-level workItemIds array.
@@ -602,9 +602,45 @@ const EXAMPLES = {
   'link.create': { projectId: 'PROJECT_UUID', workItemId: 'WORK_ITEM_UUID', data: { title: 'Link', url: 'https://example.com' } },
 };
 
+const SAMPLE_VALUES = {
+  name: 'Name', identifier: 'PROJ', color: '#3B82F6', url: 'https://example.com',
+  comment_html: '<p>text</p>', search: 'keyword',
+};
+
+function sampleValue(field) {
+  return Object.prototype.hasOwnProperty.call(SAMPLE_VALUES, field) ? SAMPLE_VALUES[field] : 'VALUE';
+}
+
+function idPlaceholder(field) {
+  return `${field.replace(/Id$/, '').replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase()}_UUID`;
+}
+
+// Builds a minimal valid input from the command definition, so commands
+// without a hand-written EXAMPLES entry still get an example that passes
+// validateArgs (covered by tests for every command).
+function generatedExample(spec) {
+  const example = {};
+  for (const field of spec.required || []) {
+    if (field === 'workItemIds') example[field] = ['WORK_ITEM_UUID'];
+    else if (field === 'identifier') example[field] = 'PROJ-123';
+    else if (field === 'confirm') example[field] = example[spec.destructiveTarget];
+    else if (field === 'query') example[field] = Object.fromEntries((spec.queryRequired || []).map(key => [key, sampleValue(key)]));
+    else if (field === 'data') {
+      const data = {};
+      for (const key of spec.dataRequired || []) data[key] = sampleValue(key);
+      if (spec.dataAnyOf && !spec.dataAnyOf.some(key => key in data)) data[spec.dataAnyOf[0]] = sampleValue(spec.dataAnyOf[0]);
+      for (const [parent, fields] of Object.entries(spec.nestedRequired || {})) {
+        data[parent] = Object.fromEntries(fields.map(key => [key, sampleValue(key)]));
+      }
+      if (spec.nonEmptyData && Object.keys(data).length === 0) data[spec.dataFields[0]] = sampleValue(spec.dataFields[0]);
+      example[field] = data;
+    } else example[field] = idPlaceholder(field);
+  }
+  return example;
+}
+
 function exampleFor(command, spec) {
-  if (EXAMPLES[command]) return EXAMPLES[command];
-  return Object.fromEntries((spec.required || []).map(field => [field, field === 'data' ? {} : field.replace(/Id$/, '').toUpperCase() + '_ID']));
+  return EXAMPLES[command] || generatedExample(spec);
 }
 
 function editDistance(a, b) {
@@ -634,7 +670,9 @@ function closestField(name, candidates) {
 }
 
 // Adds the accepted fields, a valid example and a likely correction to a
-// usage_error for a known command. Only field names are added, never input values.
+// usage_error for a known command. When the unknown field's name mentions
+// project/identifier, a hint points to projectId (UUID) and work-item.by-identifier.
+// Only field names are added, never input values.
 function addUsageDetails(command, error) {
   const spec = COMMANDS[command];
   if (!spec || !(error instanceof CliError) || error.payload.error !== 'usage_error') return error;
@@ -643,7 +681,7 @@ function addUsageDetails(command, error) {
     required: fields.required,
     queryFields: fields.query,
     dataFields: fields.data,
-    example: `node plane.js ${command} '${JSON.stringify(exampleFor(command, spec))}'`,
+    example: `node "$PLANE_CLI" ${command} '${JSON.stringify(exampleFor(command, spec))}'`,
   };
   const match = /^unknown (query |data )?field for [^:]+: (.+)$/.exec(error.payload.message || '');
   if (match) {
@@ -653,7 +691,7 @@ function addUsageDetails(command, error) {
   }
   const about = `${error.payload.message || ''}`;
   if (/project|identifier/i.test(match ? match[2] : about) && (fields.top.includes('projectId') || fields.query.includes('projectId'))) {
-    extra.hint = 'projectId is the project UUID; to look up a key like PROJ-123 use work-item.by-identifier {"identifier":"PROJ-123"}';
+    extra.hint = 'projectId takes the project UUID. To find a work item by its key (e.g. PROJ-123), use work-item.by-identifier {"identifier":"PROJ-123"}';
   }
   Object.assign(error.payload, extra);
   return error;
@@ -749,6 +787,7 @@ module.exports = {
   CliError,
   addUsageDetails,
   commandFields,
+  generatedExample,
   buildQuery,
   buildRequest,
   executeRequest,
