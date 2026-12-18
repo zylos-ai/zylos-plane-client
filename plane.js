@@ -226,10 +226,19 @@ function requireString(args, field) {
   if (typeof args[field] !== 'string' || args[field].trim() === '') usage(`${field} must be a non-empty string`);
 }
 
+function rejectWorkItemKey(value, field) {
+  if (typeof value === 'string' && /^[A-Za-z0-9]+-\d+$/.test(value)) {
+    usage(`${field} must be a project UUID`);
+  }
+}
+
 function validateArgs(command, args) {
   const spec = COMMANDS[command];
   if (!spec) usage(`unknown command: ${command}`, { commands: Object.keys(COMMANDS).sort() });
   if (!isPlainObject(args)) usage('command input must be a JSON object');
+  if (command === 'work-item.search' && 'query' in args && !isPlainObject(args.query)) {
+    usage('query must be an object, e.g. {"search":"..."}');
+  }
 
   const allowed = new Set(commandFields(spec).top);
   for (const key of Object.keys(args)) {
@@ -241,6 +250,7 @@ function validateArgs(command, args) {
   for (const field of spec.required || []) {
     if (field.endsWith('Id') || field === 'identifier' || field === 'confirm') requireString(args, field);
   }
+  rejectWorkItemKey(args.projectId, 'projectId');
   if ('workItemIds' in args) {
     if (!Array.isArray(args.workItemIds) || args.workItemIds.length === 0 || args.workItemIds.some(v => typeof v !== 'string' || !v.trim())) {
       usage('workItemIds must be a non-empty array of non-empty strings');
@@ -288,6 +298,7 @@ function validateQuery(command, spec, query) {
   for (const key of spec.queryRequired || []) {
     if (!(key in query) || query[key] === '') usage(`missing required query field: ${key}`);
   }
+  rejectWorkItemKey(query.projectId, 'query.projectId');
   if ('filters' in query && !isPlainObject(query.filters)) usage('query.filters must be a JSON object');
 }
 
@@ -552,6 +563,15 @@ function normalizeArgs(command, args) {
     out.query = query;
   }
 
+  if (command === 'cycle.work-item-add' && 'issues' in out) {
+    if ('workItemIds' in out) usage('duplicate work-item lists: issues and workItemIds');
+    if (isPlainObject(out.data) && 'issues' in out.data) {
+      usage('duplicate work-item lists: issues and data.issues');
+    }
+    out.workItemIds = out.issues;
+    delete out.issues;
+  }
+
   // *.work-item-add takes a top-level workItemIds array.
   if (top.has('workItemIds') && !('workItemIds' in out)) {
     const data = out.data;
@@ -572,6 +592,9 @@ function normalizeArgs(command, args) {
     const sequenceKey = ID_PARTS.sequence.find(k => k in out);
     const project = out[projectKey];
     const sequence = out[sequenceKey];
+    if ((Number.isInteger(sequence) && sequence < 0) || (typeof sequence === 'string' && /^-\d+$/.test(sequence))) {
+      usage(`${sequenceKey} must be a non-negative integer`);
+    }
     if (typeof project === 'string' && /^[A-Za-z0-9]+$/.test(project)
       && (Number.isInteger(sequence) || (typeof sequence === 'string' && /^\d+$/.test(sequence)))) {
       out.identifier = `${project}-${sequence}`;
@@ -670,8 +693,8 @@ function closestField(name, candidates) {
 }
 
 // Adds the accepted fields, a valid example and a likely correction to a
-// usage_error for a known command. When the unknown field's name mentions
-// project/identifier, a hint points to projectId (UUID) and work-item.by-identifier.
+// usage_error for a known command. Project and identifier errors can include
+// guidance about project UUIDs and work-item keys.
 // Only field names are added, never input values.
 function addUsageDetails(command, error) {
   const spec = COMMANDS[command];
@@ -691,7 +714,7 @@ function addUsageDetails(command, error) {
   }
   const about = `${error.payload.message || ''}`;
   if (/project|identifier/i.test(match ? match[2] : about) && (fields.top.includes('projectId') || fields.query.includes('projectId'))) {
-    extra.hint = 'projectId takes the project UUID. To find a work item by its key (e.g. PROJ-123), use work-item.by-identifier {"identifier":"PROJ-123"}';
+    extra.hint = 'Use the project UUID for projectId. If you have a work-item key such as PROJ-123, use work-item.by-identifier {"identifier":"PROJ-123"}.';
   }
   Object.assign(error.payload, extra);
   return error;
@@ -755,8 +778,9 @@ async function main(argv = process.argv.slice(2), io = { stdout: process.stdout,
       output(help(input), io.stdout);
       return 0;
     }
-    const args = normalizeArgs(command, input);
+    let args;
     try {
+      args = normalizeArgs(command, input);
       validateArgs(command, args);
     } catch (error) {
       throw addUsageDetails(command, error);

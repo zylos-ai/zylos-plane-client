@@ -5,6 +5,8 @@
 // normalization the call fails with usage_error instead of reaching Plane.
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
 const plane = require('../plane.js');
 
 const { main, validateArgs, COMMANDS } = plane;
@@ -98,6 +100,19 @@ test('work-item.search accepts projectId and search at the top level', async () 
   });
 });
 
+test('work-item.search reports a non-object query before checking top-level fields', async () => {
+  for (const query of ['login', null, []]) {
+    const err = await rejects('work-item.search', { query, projectId: 'p1' });
+    assert.equal(err.message, 'query must be an object, e.g. {"search":"..."}');
+  }
+});
+
+test('the SKILL quick reference explains where to put body fields, workItemIds and query', () => {
+  const skill = readFileSync(path.join(__dirname, '../SKILL.md'), 'utf8');
+  const quickReference = skill.split('### Field names at a glance\n')[1].split('\n## ')[0];
+  assert.match(quickReference, /^.*body fields.*`data`.*`cycle\.work-item-add`.*`workItemIds`.*top-level.*`query`.*object\.$/m);
+});
+
 test('*.work-item-add accepts data.issues, a data array, or one workItemId', async () => {
   for (const input of [
     { projectId: 'p1', cycleId: 'c1', data: { issues: ['a', 'b'] } },
@@ -121,6 +136,46 @@ test('work-item.by-identifier accepts project_identifier + sequence_id', async (
   await sends('work-item.by-identifier', { projectIdentifier: 'PROJ', sequenceId: '45' }, req => {
     assert.equal(req.url.pathname, '/api/v1/workspaces/workspace/work-items/PROJ-45/');
   });
+});
+
+test('cycle.work-item-add accepts top-level issues with the same wire body as workItemIds', async () => {
+  const ids = { projectId: 'p1', cycleId: 'c1' };
+  for (const field of ['issues', 'workItemIds']) {
+    await sends('cycle.work-item-add', { ...ids, [field]: ['a', 'b'] }, req => {
+      assert.equal(req.method, 'POST');
+      assert.equal(req.url.pathname, '/api/v1/workspaces/workspace/projects/p1/cycles/c1/cycle-issues/');
+      assert.deepEqual(req.body, { issues: ['a', 'b'] });
+    });
+  }
+});
+
+test('cycle.work-item-add rejects issues alongside workItemIds', async () => {
+  await rejects('cycle.work-item-add', {
+    projectId: 'p1', cycleId: 'c1', issues: ['a'], workItemIds: ['b'],
+  }, /duplicate.*issues.*workItemIds/i);
+});
+
+test('cycle.work-item-add rejects top-level issues alongside data.issues', async () => {
+  await rejects('cycle.work-item-add', {
+    projectId: 'p1', cycleId: 'c1', issues: ['a'], data: { issues: ['b'] },
+  }, /duplicate.*issues.*data\.issues/i);
+});
+
+test('cycle.work-item-add validates the issues alias and still requires projectId', async () => {
+  await rejects('cycle.work-item-add', { projectId: 'p1', cycleId: 'c1', issues: 'a' },
+    /workItemIds must be a non-empty array/);
+  await rejects('cycle.work-item-add', { cycleId: 'c1', issues: ['a'] }, /missing required field: projectId/);
+  await rejects('module.work-item-add', { projectId: 'p1', moduleId: 'm1', issues: ['a'] }, /unknown field/);
+});
+
+test('work-item.by-identifier rejects negative sequence aliases before making a request', async () => {
+  for (const [field, input] of [
+    ['sequence_id', { project_identifier: 'PROJ', sequence_id: -1 }],
+    ['sequenceId', { projectIdentifier: 'PROJ', sequenceId: '-1' }],
+  ]) {
+    const err = await rejects('work-item.by-identifier', input);
+    assert.equal(err.message, `${field} must be a non-negative integer`);
+  }
 });
 
 // --- input that must not be rewritten -----------------------------------------
@@ -186,6 +241,27 @@ test('usage_error suggests the closest field and explains project keys', async (
   assert.match(key.hint, /work-item\.by-identifier/);
   const far = await rejects('cycle.list', { projectId: 'p', zzzzzz: 1 }, /unknown field/);
   assert.equal(far.didYouMean, undefined);
+});
+
+test('a missing projectId hint explains the expected value and how to use a work-item key', async () => {
+  const err = await rejects('work-item.list', {}, /missing required field: projectId/);
+  assert.equal(err.hint, 'Use the project UUID for projectId. If you have a work-item key such as PROJ-123, use work-item.by-identifier {"identifier":"PROJ-123"}.');
+});
+
+test('work-item keys supplied as projectId receive a by-identifier hint without echoing the key', async () => {
+  for (const [command, input] of [
+    ['work-item.get', { projectId: 'OPENM-123', workItemId: 'w1' }],
+    ['work-item.search', { query: { search: 'login', projectId: 'OPENM-123' } }],
+  ]) {
+    const err = await rejects(command, input, /projectId must be a project UUID/);
+    assert.match(err.hint, /work-item\.by-identifier/);
+    assert.doesNotMatch(JSON.stringify(err), /OPENM-123/);
+  }
+  await sends('work-item.get', {
+    projectId: '6e870983-ca13-4b4c-a084-bb39c6223cfc', workItemId: 'w1',
+  }, req => {
+    assert.match(req.url.pathname, /\/projects\/6e870983-ca13-4b4c-a084-bb39c6223cfc\/work-items\/w1\/$/);
+  });
 });
 
 test('usage_error details never echo input values', async () => {
