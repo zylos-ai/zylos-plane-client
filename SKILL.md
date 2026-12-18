@@ -66,6 +66,8 @@ Path IDs are top-level camelCase (`projectId`, `workItemId`, `cycleId`, `stateId
 | `cycle.work-item-remove` | `{"projectId":P,"cycleId":C,"workItemId":W,"confirm":W}` |
 | `link.create` | `{"projectId":P,"workItemId":W,"data":{"title":"...","url":"https://..."}}` |
 
+For write commands, put body fields such as link URLs and titles, work-item updates, and comment content in `data`. For `cycle.work-item-add`, keep `workItemIds` top-level. Always pass `query` as an object.
+
 The client also accepts a few common spellings that can only mean one field: `project_id`, `cycle_id`, `work_item_id` and similar; `per_page`, `page_size`, `order_by`; query fields given at the top level; `data:{"issues":[...]}` or a single `workItemId` for `*.work-item-add`; and `project_identifier` plus `sequence_id` for `work-item.by-identifier`. Any other mistake returns a `usage_error` that lists `required`, `queryFields` and `dataFields`, gives a valid `example`, and often a `didYouMean`. Fix the call from that payload.
 
 Parse stdout as JSON. On failure, parse the single JSON object on stderr and respect the nonzero exit code. Preserve cursor envelopes and use the returned cursor explicitly; the client never auto-paginates or retries.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Report malformed `work-item.search` queries before checking top-level fields, and document where to put write body fields, `workItemIds`, and `query`.
+- Accept top-level `issues` on `cycle.work-item-add` and reject it when supplied alongside `workItemIds` or `data.issues`.
+- Reject negative work-item sequence IDs. Clarify project UUID hints and direct callers who pass a work-item key as `projectId` to `work-item.by-identifier`.
+
 ## 0.2.0 - 2026-12-16
 
 - Accept common field spellings that can only mean one field (`project_id`, `per_page`, query fields at the top level, `data.issues` for `*.work-item-add`, `project_identifier` + `sequence_id` for `work-item.by-identifier`). Canonical input is unchanged; nothing is renamed when the target already exists or the command does not accept it.
