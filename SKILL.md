@@ -5,7 +5,7 @@ description: >-
   Use for Plane projects, work items, states, labels, comments, cycles, modules, members, intake
   probes, filters, and pagination. Also use when an agent needs safe Plane CRUD without browser
   automation or MCP. Never place Plane credentials in command JSON, chat, logs, or documents.
-version: 0.2.0
+version: 0.2.1
 type: capability
 
 lifecycle:

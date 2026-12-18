@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-12-18
 
 - Report malformed `work-item.search` queries before checking top-level fields, and document where to put write body fields, `workItemIds`, and `query`.
 - Accept top-level `issues` on `cycle.work-item-add` and reject it when supplied alongside `workItemIds` or `data.issues`.
