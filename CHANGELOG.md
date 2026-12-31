@@ -2,7 +2,7 @@
 
 ## 0.2.2 - 2027-01-01
 
-- Accept write fields at the top level when they belong only in the command’s `data`. Duplicate fields are rejected. Changing a project key with `project.update` requires an explicit `data.identifier`.
+- Accept write fields at the top level when they belong only in the command's `data`. Duplicate fields are rejected. Changing a project key with `project.update` requires an explicit `data.identifier`.
 
 ## 0.2.1 - 2026-12-18
 

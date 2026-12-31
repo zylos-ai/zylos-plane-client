@@ -85,6 +85,7 @@ const COMMANDS = {
   }),
   'project.update': endpoint('PATCH', a => `${projectRoot(a)}/`, {
     required: ['projectId', 'data'], dataFields: PROJECT_DATA, nonEmptyData: true,
+    // A caller may use a top-level identifier to specify the project. Moving it would change the project key.
     explicitDataFields: ['identifier'],
   }),
   'project.delete': endpoint('DELETE', a => `${projectRoot(a)}/`, {
@@ -605,9 +606,7 @@ function normalizeArgs(command, args) {
   }
   const movableFields = fields.data.filter(key => Object.hasOwn(out, key)
     && !top.has(key)
-    && !top.has(canonicalName(key))
     && !queryFields.has(key)
-    && !queryFields.has(canonicalName(key))
     && !spec.explicitDataFields?.includes(key));
   if (movableFields.length === 0) return out;
   if (Object.hasOwn(out, 'data') && !isPlainObject(out.data)) usage('data must be a JSON object');
