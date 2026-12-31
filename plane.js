@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const VERSION = '0.2.1';
+const VERSION = '0.2.2';
 const USER_AGENT = `zylos-plane-client/${VERSION}`;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 300_000;
@@ -85,6 +85,8 @@ const COMMANDS = {
   }),
   'project.update': endpoint('PATCH', a => `${projectRoot(a)}/`, {
     required: ['projectId', 'data'], dataFields: PROJECT_DATA, nonEmptyData: true,
+    // A caller may use a top-level identifier to specify the project. Moving it would change the project key.
+    explicitDataFields: ['identifier'],
   }),
   'project.delete': endpoint('DELETE', a => `${projectRoot(a)}/`, {
     required: ['projectId', 'confirm'], destructiveTarget: 'projectId',
@@ -602,6 +604,20 @@ function normalizeArgs(command, args) {
       delete out[sequenceKey];
     }
   }
+  const movableFields = fields.data.filter(key => Object.hasOwn(out, key)
+    && !top.has(key)
+    && !queryFields.has(key)
+    && !spec.explicitDataFields?.includes(key));
+  if (movableFields.length === 0) return out;
+  if (Object.hasOwn(out, 'data') && !isPlainObject(out.data)) usage('data must be a JSON object');
+
+  const data = { ...out.data };
+  for (const key of movableFields) {
+    if (Object.hasOwn(data, key)) usage(`duplicate field: ${key} and data.${key}`);
+    data[key] = out[key];
+    delete out[key];
+  }
+  out.data = data;
   return out;
 }
 

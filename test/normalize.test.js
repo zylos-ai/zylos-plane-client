@@ -178,6 +178,110 @@ test('work-item.by-identifier rejects negative sequence aliases before making a 
   }
 });
 
+test('each write command with dataFields sends its top-level body fields in data', async () => {
+  const project = { projectId: 'p1' };
+  const item = { ...project, workItemId: 'w1' };
+  const cases = {
+    'project.create': [{ name: 'Demo', identifier: 'DEMO' }, { name: 'Demo', identifier: 'DEMO' }],
+    'project.update': [{ ...project, name: 'Renamed' }, { name: 'Renamed' }],
+    'work-item.create': [{ ...project, name: 'Task' }, { name: 'Task' }],
+    'work-item.update': [{ ...item, state: 's1' }, { state: 's1' },
+      'PATCH', '/api/v1/workspaces/workspace/projects/p1/work-items/w1/'],
+    'state.create': [{ ...project, name: 'Ready', color: '#123456' }, { name: 'Ready', color: '#123456' }],
+    'state.update': [{ ...project, stateId: 's1', group: 'started' }, { group: 'started' }],
+    'label.create': [{ ...project, name: 'Bug' }, { name: 'Bug' }],
+    'label.update': [{ ...project, labelId: 'l1', color: '#123456' }, { color: '#123456' }],
+    'comment.create': [{ ...item, comment_html: '<p>Hello</p>' }, { comment_html: '<p>Hello</p>' },
+      'POST', '/api/v1/workspaces/workspace/projects/p1/work-items/w1/comments/'],
+    'comment.update': [{ ...item, commentId: 'c1', comment_html: '<p>Edited</p>' }, { comment_html: '<p>Edited</p>' }],
+    'cycle.create': [{ ...project, name: 'Sprint' }, { name: 'Sprint' }],
+    'cycle.update': [{ ...project, cycleId: 'c1', end_date: '2027-01-08' }, { end_date: '2027-01-08' }],
+    'module.create': [{ ...project, name: 'Module' }, { name: 'Module' }],
+    'module.update': [{ ...project, moduleId: 'm1', members: ['u1'] }, { members: ['u1'] }],
+    'intake.create': [{ ...project, issue: { name: 'Intake task' } }, { issue: { name: 'Intake task' } },
+      'POST', '/api/v1/workspaces/workspace/projects/p1/intake-issues/'],
+    'link.create': [{ ...item, url: 'https://example.com/task' }, { url: 'https://example.com/task' },
+      'POST', '/api/v1/workspaces/workspace/projects/p1/work-items/w1/links/'],
+  };
+  const writeCommands = Object.keys(COMMANDS).filter(command => plane.commandFields(COMMANDS[command]).data.length);
+  assert.deepEqual(Object.keys(cases).sort(), writeCommands.sort());
+
+  for (const [command, [input, body, method, pathname]] of Object.entries(cases)) {
+    await sends(command, input, request => {
+      assert.deepEqual(request.body, body, command);
+      if (method) {
+        assert.equal(request.method, method, command);
+        assert.equal(request.url.href, `https://plane.example.test${pathname}`, command);
+      }
+    });
+  }
+});
+
+test('top-level state composes with snake_case IDs and keeps existing data', async () => {
+  await sends('work-item.update', {
+    project_id: 'p1', work_item_id: 'w1', state: 's1', data: { name: 'Task' },
+  }, request => {
+    assert.equal(request.url.pathname, '/api/v1/workspaces/workspace/projects/p1/work-items/w1/');
+    assert.deepEqual(request.body, { name: 'Task', state: 's1' });
+  });
+});
+
+test('moving a body field leaves the caller input and its data intact', () => {
+  const input = Object.freeze({
+    projectId: 'p1', workItemId: 'w1', state: 's1', data: Object.freeze({ name: 'Task' }),
+  });
+  assert.deepEqual(plane.normalizeArgs('work-item.update', input), {
+    projectId: 'p1', workItemId: 'w1', data: { name: 'Task', state: 's1' },
+  });
+});
+
+test('top-level state and data.state collide even for equal values or null', async () => {
+  for (const state of ['s2', 's1', null]) {
+    await rejects('work-item.update', {
+      projectId: 'p1', workItemId: 'w1', state: 's1', data: { state },
+    }, /^duplicate field: state and data\.state$/);
+  }
+});
+
+test('project.update requires an explicit data.identifier to change a project key', async () => {
+  await rejects('project.update', { projectId: 'p1', identifier: 'NEW' },
+    /^unknown field for project\.update: identifier$/);
+  await sends('project.update', { projectId: 'p1', data: { identifier: 'NEW' } }, request => {
+    assert.deepEqual(request.body, { identifier: 'NEW' });
+  });
+});
+
+test('only fields in the current command data move and unknown fields prevent sending', async () => {
+  const ids = { projectId: 'p1', workItemId: 'w1' };
+  await rejects('work-item.update', { ...ids, comment_html: '<p>Hello</p>' },
+    /^unknown field for work-item\.update: comment_html$/);
+  await rejects('work-item.list', { projectId: 'p1', state: 's1' },
+    /^unknown field for work-item\.list: state$/);
+  await rejects('work-item.update', { ...ids, state: 's1', unknown: 'x' },
+    /^unknown field for work-item\.update: unknown$/);
+});
+
+test('normal validation still runs after moving top-level body fields', async () => {
+  await rejects('work-item.update', { projectId: 'p1', workItemId: 'w1', priority: 'wrong' },
+    /^data\.priority must be one of /);
+  await rejects('work-item.update', { projectId: 'p1', state: 's1' },
+    /^missing required field: workItemId$/);
+});
+
+test('a movable field is rejected alongside non-object data', async () => {
+  for (const data of ['{}', [], null]) {
+    await rejects('work-item.update', { projectId: 'p1', workItemId: 'w1', state: 's1', data },
+      /^data must be a JSON object$/);
+  }
+});
+
+test('the command registry keeps data fields distinct from top-level and query fields', () => {
+  for (const [command, spec] of Object.entries(COMMANDS)) {
+    const { data, top, query } = plane.commandFields(spec);
+    assert.deepEqual(data.filter(key => top.includes(key) || query.includes(key)), [], command);
+  }
+});
+
 // --- input that must not be rewritten -----------------------------------------
 
 test('canonical input passes through unchanged', () => {
